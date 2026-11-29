@@ -1,7 +1,11 @@
 # Building libtgwsproxy.so
 
 The bundled binary is built from the adjacent
-`tg-ws-proxy-android-1.2.0.tar.gz` source archive at tag `v1.2.0`.
+`tg-ws-proxy-android-1.2.0.tar.gz` source archive at tag `v1.2.0` with
+`0001-cf-http-fallback.patch` applied (Cloudflare WebSocket HTTP port 80
+fallback when TLS port 443 is blocked, working DoH IP caching, custom CF
+domain normalization and 429 cooldown support, and synchronous listener close
+on stop).
 
 Prerequisites:
 
@@ -11,6 +15,7 @@ Prerequisites:
 
 ```bash
 tar -xzf tg-ws-proxy-android-1.2.0.tar.gz
+patch -d tg-ws-proxy-android-1.2.0 -p1 < 0001-cf-http-fallback.patch
 cd tg-ws-proxy-android-1.2.0
 
 export NDK="$ANDROID_SDK_ROOT/ndk/29.0.14206865"
@@ -29,10 +34,11 @@ go build \
 ```
 
 The complete pinned build, contract checks, and installation are automated by
-`scripts/build-native-arm64.sh`. The current release APK binary has SHA-256:
+`scripts/build-tgwsproxy-arm64.sh` and `scripts/build-native-arm64.sh`. The
+current release APK binary has SHA-256:
 
 ```text
-c4e5464e2ad51d679fe17fa361783f0427bd3815d70ef5927b57d9147501974c
+f0587db6c69fad02adeb8f69734aa693417fdab25394920db47addda122b9aa1
 ```
 
 Go build IDs may prevent a byte-identical output across toolchain patch

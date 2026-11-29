@@ -1,0 +1,370 @@
+--- a/tg-ws-proxy.go
++++ b/tg-ws-proxy.go
+@@ -84,6 +84,7 @@
+ 	cfproxyActiveFileName   = "cfproxy-active-domain.txt"
+ 	cfproxyRefreshInterval  = 12 * time.Hour
+ 	cfproxyDialPhaseTimeout = 4 * time.Second
++	cfproxyTlsPhaseTimeout  = 2500 * time.Millisecond
+ 	cfproxyFallbackParallel = 2
+ 	cfproxy429Cooldown      = 45 * time.Second
+ 	cfproxy429MaxCooldown   = 5 * time.Minute
+@@ -104,6 +105,7 @@
+ 
+ func init() {
+ 	poolSize.Store(defaultPoolSz)
++	cfPrefersTLS.Store(true)
+ }
+ 
+ // Cloudflare proxy config
+@@ -117,6 +119,7 @@
+ 	cfproxy429StateByDomain = make(map[string]cfproxy429State)
+ 	cfproxy429Mu            sync.RWMutex
+ 	cfproxyAttemptSem       = make(chan struct{}, cfproxyGlobalParallel)
++	cfPrefersTLS            atomic.Bool
+ )
+ 
+ const cfproxyDomainsURL = "https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt"
+@@ -141,8 +144,9 @@
+ }
+ 
+ var (
+-	dohCache  sync.Map
+-	dohClient = &http.Client{
++	dohCache         sync.Map
++	cfWorkingIPCache sync.Map
++	dohClient        = &http.Client{
+ 		Timeout: 1500 * time.Millisecond,
+ 		Transport: &http.Transport{
+ 			MaxIdleConns:        10,
+@@ -305,7 +309,7 @@
+ }
+ 
+ func clearCfproxy429Cooldown(domain string) {
+-	domain = normalizeCfDomain(domain)
++	domain = normalizeCfTargetDomain(domain)
+ 	if domain == "" {
+ 		return
+ 	}
+@@ -367,7 +371,7 @@
+ }
+ 
+ func markCfproxy429Cooldown(domain string, err error) {
+-	domain = normalizeCfDomain(domain)
++	domain = normalizeCfTargetDomain(domain)
+ 	if domain == "" {
+ 		return
+ 	}
+@@ -390,7 +394,7 @@
+ }
+ 
+ func cfproxy429CooldownRemaining(domain string) time.Duration {
+-	domain = normalizeCfDomain(domain)
++	domain = normalizeCfTargetDomain(domain)
+ 	if domain == "" {
+ 		return 0
+ 	}
+@@ -545,11 +549,13 @@
+ 
+ 	cfproxyMu.Lock()
+ 	defer cfproxyMu.Unlock()
+-	if cfproxyUserDomain != "" {
+-		cfproxyDomains = []string{cfproxyUserDomain}
+-		activeCfDomain = cfproxyUserDomain
++	if userDomain := normalizeUserCfDomain(cfproxyUserDomain); userDomain != "" {
++		cfproxyUserDomain = userDomain
++		cfproxyDomains = []string{userDomain}
++		activeCfDomain = userDomain
+ 		return
+ 	}
++	cfproxyUserDomain = ""
+ 
+ 	if len(cached) > 0 {
+ 		cfproxyDomains = mergeCfproxyDomains(cached, defaults)
+@@ -1026,6 +1032,10 @@
+ }
+ 
+ func wsConnectOnce(ctx context.Context, dialAddr, domain, path string, timeout time.Duration) (*RawWebSocket, error) {
++	return wsConnectOnceWithMode(ctx, dialAddr, domain, path, timeout, true)
++}
++
++func wsConnectOnceWithMode(ctx context.Context, dialAddr, domain, path string, timeout time.Duration, secure bool) (*RawWebSocket, error) {
+ 	if dialAddr == "" {
+ 		return nil, fmt.Errorf("empty dial address")
+ 	}
+@@ -1034,11 +1044,12 @@
+ 		Timeout: timeout,
+ 	}
+ 
+-	tlsCfg := tlsConfigPool.Clone()
+-	tlsCfg.ServerName = domain
+-	tlsCfg.InsecureSkipVerify = true
++	port := "443"
++	if !secure {
++		port = "80"
++	}
+ 
+-	targetAddr := net.JoinHostPort(dialAddr, "443")
++	targetAddr := net.JoinHostPort(dialAddr, port)
+ 	rawConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+ 	if err != nil {
+ 		return nil, err
+@@ -1046,19 +1057,25 @@
+ 
+ 	setSockOpts(rawConn)
+ 
+-	tlsConn := tls.Client(rawConn, tlsCfg)
+-	handshakeTimeout := wsHandshakeTimeout(timeout)
+-	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+-	defer cancel()
++	if secure {
++		tlsCfg := tlsConfigPool.Clone()
++		tlsCfg.ServerName = domain
++		tlsCfg.InsecureSkipVerify = true
++
++		tlsConn := tls.Client(rawConn, tlsCfg)
++		handshakeTimeout := wsHandshakeTimeout(timeout)
++		handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
++		defer cancel()
+ 
+-	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+-	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+-		rawConn.Close()
+-		logDebug.Printf(" ws tls fail %s via %s: %s", domain, dialAddr, compactConnError(err))
+-		return nil, err
++		_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
++		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
++			rawConn.Close()
++			logDebug.Printf(" ws tls fail %s via %s: %s", domain, dialAddr, compactConnError(err))
++			return nil, err
++		}
++		_ = tlsConn.SetDeadline(time.Time{})
++		rawConn = tlsConn
+ 	}
+-	_ = tlsConn.SetDeadline(time.Time{})
+-	rawConn = tlsConn
+ 
+ 	wsKeyBytes := make([]byte, 16)
+ 	_, _ = rand.Read(wsKeyBytes)
+@@ -1136,7 +1153,7 @@
+ 	}
+ }
+ 
+-func cfConnectDomain(ctx context.Context, domain, path string, timeout float64) (*RawWebSocket, string, error) {
++func cfConnectDomain(ctx context.Context, domain, path string, timeout float64) (*RawWebSocket, string, bool, error) {
+ 	if path == "" {
+ 		path = "/apiws"
+ 	}
+@@ -1147,36 +1164,74 @@
+ 		phaseTimeout = cfproxyDialPhaseTimeout
+ 	}
+ 
+-	hostCtx, cancelHost, hostTimeout := newTimedAttemptContext(ctx, phaseTimeout)
+-	ws, hostErr := wsConnectOnce(hostCtx, domain, domain, path, hostTimeout)
+-	cancelHost()
++	preferTLS := cfPrefersTLS.Load()
++	modes := [2]bool{preferTLS, !preferTLS}
++
++	dialWithFallback := func(dialAddr string) (*RawWebSocket, bool, error) {
++		var lastErr error
++		for _, secure := range modes {
++			modeTimeout := phaseTimeout
++			if secure && modeTimeout > cfproxyTlsPhaseTimeout {
++				modeTimeout = cfproxyTlsPhaseTimeout
++			}
++			modeCtx, cancelMode, effectiveTimeout := newTimedAttemptContext(ctx, modeTimeout)
++			ws, err := wsConnectOnceWithMode(modeCtx, dialAddr, domain, path, effectiveTimeout, secure)
++			cancelMode()
++			if err == nil {
++				cfPrefersTLS.Store(secure)
++				return ws, secure, nil
++			}
++			lastErr = err
++			if isHTTPStatusError(err, http.StatusTooManyRequests) || ctx.Err() != nil {
++				return nil, secure, err
++			}
++		}
++		return nil, false, lastErr
++	}
++
++	if val, ok := cfWorkingIPCache.Load(domain); ok {
++		entry := val.(dohCacheEntry)
++		if time.Now().Before(entry.exp) && entry.ip != "" {
++			ws, usedTLS, cachedErr := dialWithFallback(entry.ip)
++			if cachedErr == nil {
++				return ws, entry.ip, usedTLS, nil
++			}
++			cfWorkingIPCache.Delete(domain)
++			if isHTTPStatusError(cachedErr, http.StatusTooManyRequests) || ctx.Err() != nil {
++				return nil, entry.ip, usedTLS, cachedErr
++			}
++		} else {
++			cfWorkingIPCache.Delete(domain)
++		}
++	}
++
++	ws, usedTLS, hostErr := dialWithFallback(domain)
+ 	if hostErr == nil {
+-		return ws, "", nil
++		return ws, "", usedTLS, nil
+ 	}
+ 	if isHTTPStatusError(hostErr, http.StatusTooManyRequests) {
+-		return nil, "", hostErr
++		return nil, "", usedTLS, hostErr
+ 	}
+ 	if ctx.Err() != nil {
+-		return nil, "", hostErr
++		return nil, "", usedTLS, hostErr
+ 	}
+ 
+ 	resolvedIP := resolveDoH(ctx, domain)
+ 	if resolvedIP == "" {
+ 		logDebug.Printf(" CF DNS %s -> no result", domain)
+-		return nil, "", hostErr
++		return nil, "", false, hostErr
+ 	}
+ 
+ 	logDebug.Printf(" CF DNS %s -> %s", domain, resolvedIP)
+-	ipCtx, cancelIP, ipTimeout := newTimedAttemptContext(ctx, phaseTimeout)
+-	ws, err := wsConnectOnce(ipCtx, resolvedIP, domain, path, ipTimeout)
+-	cancelIP()
++	ws, usedTLS, err := dialWithFallback(resolvedIP)
+ 	if err == nil {
+-		return ws, resolvedIP, nil
++		cfWorkingIPCache.Store(domain, dohCacheEntry{ip: resolvedIP, exp: time.Now().Add(5 * time.Minute)})
++		return ws, resolvedIP, usedTLS, nil
+ 	}
+ 	if ctx.Err() == nil {
+ 		logCfConnError(" CF IP fail %s (%s): %s", err, domain, resolvedIP, compactConnError(err))
+ 	}
+-	return nil, resolvedIP, err
++	return nil, resolvedIP, usedTLS, err
+ }
+ 
+ func wsConnect(ctx context.Context, ip, domain, path string, timeout float64) (*RawWebSocket, error) {
+@@ -2063,8 +2118,34 @@
+ 	return true
+ }
+ 
++func normalizeUserCfDomain(raw string) string {
++	d := strings.ToLower(strings.TrimSpace(raw))
++	d = strings.TrimPrefix(d, "https://")
++	d = strings.TrimPrefix(d, "http://")
++	if idx := strings.IndexByte(d, '/'); idx >= 0 {
++		d = d[:idx]
++	}
++	d = strings.TrimSuffix(strings.TrimSpace(d), ".")
++	if d == "" || strings.ContainsAny(d, " \t\r\n") {
++		return ""
++	}
++	return d
++}
++
++func normalizeCfTargetDomain(baseDomain string) string {
++	cfproxyMu.RLock()
++	userDomain := normalizeUserCfDomain(cfproxyUserDomain)
++	cfproxyMu.RUnlock()
++
++	trimmed := normalizeUserCfDomain(baseDomain)
++	if userDomain != "" && trimmed == userDomain {
++		return userDomain
++	}
++	return normalizeCfDomain(baseDomain)
++}
++
+ func tryCfproxyBaseDomain(ctx context.Context, dc int, baseDomain string) (*RawWebSocket, string) {
+-	baseDomain = normalizeCfDomain(baseDomain)
++	baseDomain = normalizeCfTargetDomain(baseDomain)
+ 	if baseDomain == "" {
+ 		return nil, ""
+ 	}
+@@ -2080,7 +2161,7 @@
+ 	domain := fmt.Sprintf("kws%d.%s", dc, baseDomain)
+ 	logDebug.Printf(" CF try %s", domain)
+ 
+-	ws, resolvedIP, err := cfConnectDomain(ctx, domain, "/apiws", 5)
++	ws, resolvedIP, usedTLS, err := cfConnectDomain(ctx, domain, "/apiws", 5)
+ 	if err != nil {
+ 		if ctx.Err() == nil && isHTTPStatusError(err, http.StatusTooManyRequests) {
+ 			markCfproxy429Cooldown(baseDomain, err)
+@@ -2096,10 +2177,14 @@
+ 	}
+ 
+ 	clearCfproxy429Cooldown(baseDomain)
++	proto := "https"
++	if !usedTLS {
++		proto = "http"
++	}
+ 	if resolvedIP != "" {
+-		logDebug.Printf(" CF ok %s via %s", domain, resolvedIP)
++		logDebug.Printf(" CF ok %s via %s (%s)", domain, resolvedIP, proto)
+ 	} else {
+-		logDebug.Printf(" CF ok %s via hostname", domain)
++		logDebug.Printf(" CF ok %s via hostname (%s)", domain, proto)
+ 	}
+ 	return ws, baseDomain
+ }
+@@ -2743,6 +2828,9 @@
+ 		signalProxyStart(started, fmt.Errorf("listen on %s: %w", addr, err))
+ 		return fmt.Errorf("listen on %s: %w", addr, err)
+ 	}
++	globalListenerMu.Lock()
++	globalListener = listener
++	globalListenerMu.Unlock()
+ 	signalProxyStart(started, nil)
+ 
+ 	srvCtx, srvCancel := context.WithCancel(ctx)
+@@ -2792,6 +2880,11 @@
+ 	}()
+ 
+ 	<-srvCtx.Done()
++	globalListenerMu.Lock()
++	if globalListener == listener {
++		globalListener = nil
++	}
++	globalListenerMu.Unlock()
+ 	_ = listener.Close()
+ 
+ 	done := make(chan struct{})
+@@ -2845,9 +2938,11 @@
+ // ---------------------------------------------------------------------------
+ 
+ var (
+-	globalCtx    context.Context
+-	globalCancel context.CancelFunc
+-	globalMu     sync.Mutex
++	globalCtx        context.Context
++	globalCancel     context.CancelFunc
++	globalMu         sync.Mutex
++	globalListener   net.Listener
++	globalListenerMu sync.Mutex
+ )
+ 
+ //export StartProxy
+@@ -2913,6 +3008,18 @@
+ 	globalCancel = nil
+ 	globalCtx = nil
+ 
++	globalListenerMu.Lock()
++	if globalListener != nil {
++		_ = globalListener.Close()
++		globalListener = nil
++	}
++	globalListenerMu.Unlock()
++
++	cfPrefersTLS.Store(true)
++	cfWorkingIPCache.Range(func(k, _ any) bool {
++		cfWorkingIPCache.Delete(k)
++		return true
++	})
+ 	stats.Reset()
+ 
+ 	wsBlackMu.Lock()
+@@ -2954,7 +3061,7 @@
+ 
+ 	cfproxyEnabled = int(enabled) != 0
+ 
+-	userDomain := C.GoString(cUserDomain)
++	userDomain := normalizeUserCfDomain(C.GoString(cUserDomain))
+ 	cfproxyUserDomain = userDomain
+ 
+ 	if userDomain != "" {

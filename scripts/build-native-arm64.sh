@@ -14,6 +14,7 @@ readonly TG_ARCHIVE_SHA256=328409ea4dfcbc50eb3b9dbc24dec9535442a69d926b91e8fb257
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_dir=${NATIVE_OUTPUT_DIR:-$repo_root/app/src/main/jniLibs/arm64-v8a}
 tg_archive="$repo_root/third_party/tg-ws-proxy-android/tg-ws-proxy-android-1.2.0.tar.gz"
+tg_patch="$repo_root/third_party/tg-ws-proxy-android/0001-cf-http-fallback.patch"
 
 sdk_root=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
 ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
@@ -40,7 +41,7 @@ readonly readelf="$toolchain/bin/llvm-readelf"
 readonly nm="$toolchain/bin/llvm-nm"
 readonly strip="$toolchain/bin/llvm-strip"
 readonly page_ldflags="-Wl,-z,max-page-size=16384,-z,common-page-size=16384"
-for tool in git go make tar python3 "$cc" "$readelf" "$nm" "$strip" "$ndk/ndk-build"; do
+for tool in git go make tar patch python3 "$cc" "$readelf" "$nm" "$strip" "$ndk/ndk-build"; do
     command -v "$tool" >/dev/null || {
         echo "Required tool not found: $tool" >&2
         exit 2
@@ -92,6 +93,7 @@ echo "$TG_ARCHIVE_SHA256  $tg_archive" | sha256sum --check --status || {
     exit 1
 }
 tar -xzf "$tg_archive" -C "$work_dir"
+patch -d "$work_dir/tg-ws-proxy-android-1.2.0" -p1 < "$tg_patch"
 
 export GOOS=android
 export GOARCH=arm64
