@@ -85,3 +85,46 @@ func TestNoPostOrStreaming(t *testing.T) {
 		}
 	}
 }
+
+func TestBadUplinkDoesNotDropQueuedDownlink(t *testing.T) {
+	priv, pub, _ := proto.GenStaticKey()
+	psk := make([]byte, 32)
+	rand.Read(psk)
+	s := NewServer(ServerCfg{StaticPriv: priv, StaticPub: pub, Users: map[string][]byte{"alice": psk}})
+	_, eph, _ := proto.GenStaticKey()
+	ep := base64.RawURLEncoding.EncodeToString(eph[:])
+	sid := strings.Repeat("d", 32)
+	ts := fmt.Sprint(time.Now().Unix())
+	nonce := strings.Repeat("e", 32)
+	mac := hex.EncodeToString(proto.HelloMAC(psk, "alice", sid, ep, ts, nonce))
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("GET", fmt.Sprintf("/s/%s/hello/alice/%s/%s/%s/%s", sid, ep, ts, nonce, mac), nil))
+	if w.Code != 200 {
+		t.Fatalf("hello failed: %d", w.Code)
+	}
+
+	s.mu.Lock()
+	st := s.sid[sid]
+	s.mu.Unlock()
+	defer st.close()
+
+	queued := []byte("queued-downlink-frame")
+	st.mu.Lock()
+	st.pollBuf = append(st.pollBuf, queued)
+	st.pollBytes += len(queued)
+	st.mu.Unlock()
+
+	// Send a malformed uplink (invalid base64) -> 400
+	wBad := httptest.NewRecorder()
+	s.ServeHTTP(wBad, httptest.NewRequest("GET", "/s/"+sid+"/"+strings.Repeat("1", 16)+"/!!!invalid!!!", nil))
+	if wBad.Code != 400 {
+		t.Fatalf("expected 400, got %d", wBad.Code)
+	}
+
+	// Next valid poll must still receive the queued downlink frame
+	wPoll := httptest.NewRecorder()
+	s.ServeHTTP(wPoll, httptest.NewRequest("GET", "/s/"+sid+"/"+strings.Repeat("2", 16), nil))
+	if wPoll.Code != 200 || wPoll.Body.String() != string(queued) {
+		t.Fatalf("downlink lost after 400: code=%d body=%q", wPoll.Code, wPoll.Body.String())
+	}
+}

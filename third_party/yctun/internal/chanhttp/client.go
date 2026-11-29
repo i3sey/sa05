@@ -14,16 +14,37 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"yctun/internal/proto"
 )
+
+// maxGetBatchBytes bounds the raw sealed uplink payload per GET request so
+// base64url(payload) stays well below both Yandex CDN URI limits and relayd's
+// 11,000-byte payload / 16,000-byte path limits, while still fitting a full
+// 8 KiB DataChunk frame (~8,359 bytes sealed).
+const maxGetBatchBytes = 8500
+
+// ErrSessionGone is returned when the origin responds with HTTP 404 (e.g. after
+// IdleTTL expiry or a server restart), signalling that relayc must re-hello.
+var ErrSessionGone = errors.New("session gone (404)")
+
+type permanentHTTPError struct{ code int }
+
+func (e *permanentHTTPError) Error() string { return fmt.Sprintf("permanent status %d", e.code) }
+
+type transportError struct{ err error }
+
+func (e *transportError) Error() string { return e.err.Error() }
+func (e *transportError) Unwrap() error { return e.err }
 
 type ClientCfg struct {
 	Chunk      int           // байт на uplink-запрос (после b64 ~ +33%)
@@ -44,22 +65,31 @@ type Client struct {
 
 	sendCh chan []byte // запечатанные фреймы от session
 	onRecv func(proto.Frame)
-	// OnReconnect вызывается после обрыва стрим-даунлинка (ретрансмит)
+	// OnReconnect вызывается после обрыва канала (ретрансмит)
 	OnReconnect func()
+	// OnSessionGone вызывается один раз при HTTP 404 (сессия истекла/потеряна на сервере)
+	OnSessionGone func()
+	goneOnce      sync.Once
 
+	tr       *http.Transport
 	hc       *http.Client // аплинк (с таймаутом)
 	streamHC *http.Client // стрим (без таймаута)
 
+	ctx    context.Context
+	cancel context.CancelFunc
 	stopCh chan struct{}
 	doneCh chan struct{}
 }
 
 func NewClient(base *url.URL, sid string, sealer *proto.Sealer, opener *proto.Opener, cfg ClientCfg, onRecv func(proto.Frame)) *Client {
 	if cfg.Chunk <= 0 {
-		cfg.Chunk = 12288
+		cfg.Chunk = 4096
+	}
+	if !cfg.PostUplink && cfg.Chunk > maxGetBatchBytes {
+		cfg.Chunk = maxGetBatchBytes
 	}
 	if cfg.Workers <= 0 {
-		cfg.Workers = 6
+		cfg.Workers = 3
 	}
 	if cfg.PollMs <= 0 {
 		cfg.PollMs = 400
@@ -68,29 +98,35 @@ func NewClient(base *url.URL, sid string, sealer *proto.Sealer, opener *proto.Op
 		cfg.Streams = 4
 	}
 	if cfg.Timeout <= 0 {
-		cfg.Timeout = 20 * time.Second
+		cfg.Timeout = 12 * time.Second
 	}
 	tr := &http.Transport{
-		Proxy:               nil, // CDN only; never inherit HTTP(S)_PROXY
-		ForceAttemptHTTP2:   true,
-		DisableCompression:  true,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     60 * time.Second,
+		Proxy:                 nil, // CDN only; never inherit HTTP(S)_PROXY
+		ForceAttemptHTTP2:     true,
+		DisableCompression:    true,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: cfg.Timeout,
 		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
+			Timeout:   8 * time.Second,
+			KeepAlive: 15 * time.Second,
 		}).DialContext,
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
 		base:     base,
 		sid:      sid,
 		sealer:   sealer,
 		opener:   opener,
 		cfg:      cfg,
-		hc:       &http.Client{Transport: tr, Timeout: cfg.Timeout + 10*time.Second, CheckRedirect: RejectRedirect},
+		tr:       tr,
+		hc:       &http.Client{Transport: tr, Timeout: cfg.Timeout + 3*time.Second, CheckRedirect: RejectRedirect},
 		streamHC: &http.Client{Transport: tr, CheckRedirect: RejectRedirect},
 		sendCh:   make(chan []byte, 2048),
 		onRecv:   onRecv,
+		ctx:      ctx,
+		cancel:   cancel,
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
@@ -121,9 +157,20 @@ func (c *Client) Stop() {
 	select {
 	case <-c.stopCh:
 	default:
+		c.cancel()
 		close(c.stopCh)
 	}
 	<-c.doneCh
+	c.tr.CloseIdleConnections()
+}
+
+func (c *Client) notifySessionGone() {
+	c.goneOnce.Do(func() {
+		log.Print("yctun: session expired on origin (404), requesting re-hello")
+		if c.OnSessionGone != nil {
+			go c.OnSessionGone()
+		}
+	})
 }
 
 // RejectRedirect prevents a CDN response from sending secrets to another host.
@@ -138,6 +185,7 @@ func nonceHex() string {
 // workerLoop: батчит фреймы и шлёт GET; ответ — даунлинк-фреймы.
 func (c *Client) workerLoop() {
 	ua := pickUA()
+	var carry []byte
 	for {
 		select {
 		case <-c.stopCh:
@@ -147,21 +195,35 @@ func (c *Client) workerLoop() {
 
 		var batch [][]byte
 		total := 0
-		timer := time.NewTimer(2 * time.Millisecond)
-	drain:
-		for total < c.cfg.Chunk {
-			select {
-			case b := <-c.sendCh:
-				batch = append(batch, b)
-				total += len(b)
-				if total >= c.cfg.Chunk {
-					break drain
-				}
-			case <-timer.C:
-				break drain
-			}
+		if carry != nil {
+			batch = append(batch, carry)
+			total = len(carry)
+			carry = nil
 		}
-		timer.Stop()
+		if total < c.cfg.Chunk {
+			timer := time.NewTimer(2 * time.Millisecond)
+		drain:
+			for total < c.cfg.Chunk {
+				select {
+				case b := <-c.sendCh:
+					if !c.cfg.PostUplink && len(batch) > 0 && total+len(b) > maxGetBatchBytes {
+						carry = b
+						break drain
+					}
+					batch = append(batch, b)
+					total += len(b)
+					if total >= c.cfg.Chunk {
+						break drain
+					}
+				case <-timer.C:
+					break drain
+				case <-c.stopCh:
+					timer.Stop()
+					return
+				}
+			}
+			timer.Stop()
+		}
 
 		var body []byte
 		if len(batch) > 0 {
@@ -178,8 +240,22 @@ func (c *Client) workerLoop() {
 				}
 				break
 			}
+			if errors.Is(err, ErrSessionGone) {
+				c.notifySessionGone()
+				return
+			}
+			var permErr *permanentHTTPError
+			if errors.As(err, &permErr) {
+				log.Printf("yctun: dropping rejected uplink batch (%v, len=%d)", permErr, len(body))
+				break
+			}
+			var trErr *transportError
+			if errors.As(err, &trErr) {
+				// Drop potentially half-open/blackholed mobile HTTP/2 sockets.
+				c.tr.CloseIdleConnections()
+			}
 			if !failed {
-				log.Print("yctun: uplink unavailable (URL and encrypted payload omitted)")
+				log.Printf("yctun: uplink unavailable (%v)", err)
 			}
 			failed = true
 			// Never discard an encrypted batch after a transient CDN failure.
@@ -193,7 +269,7 @@ func (c *Client) workerLoop() {
 			}
 		}
 
-		if len(batch) == 0 {
+		if len(batch) == 0 && carry == nil {
 			select {
 			case <-c.stopCh:
 				return
@@ -217,7 +293,7 @@ func (c *Client) roundTrip(ua string, body []byte) ([]byte, error) {
 		}
 	}
 	reqURL, hdrPath := tunnelRequestURL(c.base, p)
-	req, err := http.NewRequest(method, reqURL, reqBody)
+	req, err := http.NewRequestWithContext(c.ctx, method, reqURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("invalid tunnel request")
 	}
@@ -229,14 +305,24 @@ func (c *Client) roundTrip(ua string, body []byte) ([]byte, error) {
 	req.Header.Set("Accept", "*/*")
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("CDN HTTPS request failed")
+		return nil, &transportError{err: fmt.Errorf("CDN HTTPS request failed")}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil, ErrSessionGone
+	}
+	if resp.StatusCode == http.StatusBadRequest ||
+		resp.StatusCode == http.StatusRequestURITooLong ||
+		resp.StatusCode == http.StatusRequestHeaderFieldsTooLarge {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return nil, &permanentHTTPError{code: resp.StatusCode}
+	}
 	if resp.StatusCode != 200 && resp.StatusCode != 204 {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 }
 
 // streamLoop: стрим-даунлинк с переподключением.

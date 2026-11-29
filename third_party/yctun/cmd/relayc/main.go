@@ -19,6 +19,8 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -74,46 +76,6 @@ func main() {
 		log.Fatal("server_pub должен быть hex (32 байта)")
 	}
 
-	// эфемерный ключ и sid сессии
-	ephPriv, ephPub, err := proto.GenStaticKey()
-	if err != nil {
-		log.Fatal(err)
-	}
-	sid := randHex(16)
-
-	// hello: получаем статический pubkey сервера (base64 raw)
-	ephText := base64.RawURLEncoding.EncodeToString(ephPub[:])
-	ts := fmt.Sprint(time.Now().Unix())
-	nonce := randHex(16)
-	helloPath := "/s/" + sid + "/hello/" + cfg.UserID + "/" + ephText + "/" + ts + "/" + nonce + "/" + hex.EncodeToString(proto.HelloMAC(psk, cfg.UserID, sid, ephText, ts, nonce))
-	gotPubB64, err := httpGet(base, helloPath)
-	if err != nil {
-		log.Fatal("hello: CDN HTTPS request failed")
-	}
-	gotPub, err := base64.RawURLEncoding.DecodeString(string(gotPubB64))
-	if err != nil || len(gotPub) != 32 {
-		log.Fatalf("hello: плохой ответ (%q)", string(gotPubB64))
-	}
-	if !equalBytes(gotPub, serverPub) {
-		log.Fatalf("pubkey сервера не совпал с конфигом! pubhash с сервера: %s",
-			proto.PubHash(gotPub))
-	}
-
-	c2s, s2c, err := proto.DeriveSessionKeys(ephPriv, [32]byte(serverPub), psk, cfg.UserID, sid)
-	if err != nil {
-		log.Fatal(err)
-	}
-	sealer, err := proto.NewSealer(c2s)
-	if err != nil {
-		log.Fatal(err)
-	}
-	opener, err := proto.NewOpener(s2c)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	sess := session.New(nil)
-
 	stream := false
 	if cfg.Stream != nil {
 		stream = *cfg.Stream
@@ -122,29 +84,32 @@ func main() {
 	if cfg.PostUplink != nil {
 		postUplink = *cfg.PostUplink
 	}
-	t := chanhttp.NewClient(base, sid, sealer, opener, chanhttp.ClientCfg{
-		Chunk:      cfg.Chunk,
-		Workers:    cfg.Workers,
-		PollMs:     cfg.PollMs,
-		Stream:     stream,
-		Streams:    cfg.Streams,
-		PostUplink: postUplink,
-	}, sess.HandleFrame)
-	t.OnReconnect = sess.Resend
-
-	// session.Out -> seal -> transport
-	go func() {
-		for f := range sess.Out() {
-			t.Send(sealer.Seal(proto.EncodeMux(f)))
-		}
-	}()
-	go t.Run()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	mgr := &tunnelManager{
+		base:       base,
+		userID:     cfg.UserID,
+		psk:        psk,
+		serverPub:  serverPub,
+		clientCfg: chanhttp.ClientCfg{
+			Chunk:      cfg.Chunk,
+			Workers:    cfg.Workers,
+			PollMs:     cfg.PollMs,
+			Stream:     stream,
+			Streams:    cfg.Streams,
+			PostUplink: postUplink,
+		},
+		ctx: ctx,
+	}
+	sid, err := mgr.connect(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	srv := &socks5.Server{
 		Listen: cfg.Listen,
 		Open: func(c context.Context, addr string) (net.Conn, error) {
-			st, err := sess.Open(c, addr)
+			st, err := mgr.open(c, addr)
 			if err != nil {
 				return nil, err
 			}
@@ -159,13 +124,167 @@ func main() {
 		<-sig
 		log.Printf("останавливаюсь...")
 		cancel()
-		t.Stop()
+		mgr.stop()
 		time.Sleep(300 * time.Millisecond)
 		os.Exit(0)
 	}()
 
 	if err := srv.Run(ctx); err != nil {
 		log.Fatal(err)
+	}
+}
+
+type tunnelManager struct {
+	base      *url.URL
+	userID    string
+	psk       []byte
+	serverPub []byte
+	clientCfg chanhttp.ClientCfg
+	ctx       context.Context
+
+	mu           sync.RWMutex
+	sess         *session.Session
+	client       *chanhttp.Client
+	reconnecting atomic.Bool
+}
+
+func (m *tunnelManager) connect(ctx context.Context) (string, error) {
+	ephPriv, ephPub, err := proto.GenStaticKey()
+	if err != nil {
+		return "", err
+	}
+	sid := randHex(16)
+
+	ephText := base64.RawURLEncoding.EncodeToString(ephPub[:])
+	ts := fmt.Sprint(time.Now().Unix())
+	nonce := randHex(16)
+	helloPath := "/s/" + sid + "/hello/" + m.userID + "/" + ephText + "/" + ts + "/" + nonce + "/" + hex.EncodeToString(proto.HelloMAC(m.psk, m.userID, sid, ephText, ts, nonce))
+	gotPubB64, err := httpGet(ctx, m.base, helloPath)
+	if err != nil {
+		return "", fmt.Errorf("hello: %w", err)
+	}
+	gotPub, err := base64.RawURLEncoding.DecodeString(string(gotPubB64))
+	if err != nil || len(gotPub) != 32 {
+		return "", fmt.Errorf("hello: плохой ответ (%q)", string(gotPubB64))
+	}
+	if !equalBytes(gotPub, m.serverPub) {
+		return "", fmt.Errorf("pubkey сервера не совпал с конфигом! pubhash с сервера: %s",
+			proto.PubHash(gotPub))
+	}
+
+	c2s, s2c, err := proto.DeriveSessionKeys(ephPriv, [32]byte(m.serverPub), m.psk, m.userID, sid)
+	if err != nil {
+		return "", err
+	}
+	sealer, err := proto.NewSealer(c2s)
+	if err != nil {
+		return "", err
+	}
+	opener, err := proto.NewOpener(s2c)
+	if err != nil {
+		return "", err
+	}
+
+	sess := session.New(nil)
+	t := chanhttp.NewClient(m.base, sid, sealer, opener, m.clientCfg, sess.HandleFrame)
+	t.OnReconnect = sess.Resend
+	t.OnSessionGone = func() { m.reconnect() }
+
+	go func() {
+		for {
+			select {
+			case <-sess.Done():
+				return
+			case f := <-sess.Out():
+				t.Send(sealer.Seal(proto.EncodeMux(f)))
+			}
+		}
+	}()
+	go t.Run()
+
+	m.mu.Lock()
+	oldSess := m.sess
+	oldClient := m.client
+	m.sess = sess
+	m.client = t
+	m.mu.Unlock()
+
+	if oldSess != nil {
+		oldSess.Close()
+	}
+	if oldClient != nil {
+		oldClient.Stop()
+	}
+	return sid, nil
+}
+
+func (m *tunnelManager) reconnect() {
+	if !m.reconnecting.CompareAndSwap(false, true) {
+		return
+	}
+	defer m.reconnecting.Store(false)
+
+	// Tear down the dead session right away so active SOCKS streams unblock and retry.
+	m.mu.Lock()
+	oldSess := m.sess
+	oldClient := m.client
+	m.sess = nil
+	m.client = nil
+	m.mu.Unlock()
+
+	if oldSess != nil {
+		oldSess.Close()
+	}
+	if oldClient != nil {
+		oldClient.Stop()
+	}
+
+	backoff := 500 * time.Millisecond
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		default:
+		}
+		sid, err := m.connect(m.ctx)
+		if err == nil {
+			log.Printf("relayc: сессия переустановлена (sid=%s)", sid)
+			return
+		}
+		log.Printf("relayc: re-hello не удался (%v), повтор через %v", err, backoff)
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 10*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (m *tunnelManager) open(ctx context.Context, addr string) (*session.Stream, error) {
+	m.mu.RLock()
+	sess := m.sess
+	m.mu.RUnlock()
+	if sess == nil {
+		return nil, session.ErrClosed
+	}
+	return sess.Open(ctx, addr)
+}
+
+func (m *tunnelManager) stop() {
+	m.mu.Lock()
+	sess := m.sess
+	client := m.client
+	m.sess = nil
+	m.client = nil
+	m.mu.Unlock()
+	if sess != nil {
+		sess.Close()
+	}
+	if client != nil {
+		client.Stop()
 	}
 }
 
@@ -206,12 +325,15 @@ func usePublicDNS(servers []string) {
 		}
 	}
 	addresses = append(addresses, "77.88.8.8:53", "8.8.8.8:53", "1.1.1.1:53")
+	var dnsCursor atomic.Uint64
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			d := net.Dialer{Timeout: 3 * time.Second}
+			start := int((dnsCursor.Add(1) - 1) % uint64(len(addresses)))
 			var last error
-			for _, dns := range addresses {
+			for i := 0; i < len(addresses); i++ {
+				dns := addresses[(start+i)%len(addresses)]
 				c, err := d.DialContext(ctx, "udp", dns)
 				if err == nil {
 					return c, nil
@@ -223,16 +345,16 @@ func usePublicDNS(servers []string) {
 	}
 }
 
-func httpGet(base *url.URL, p string) ([]byte, error) {
+func httpGet(ctx context.Context, base *url.URL, p string) ([]byte, error) {
 	reqURL, hdrPath := chanhttp.TunnelRequestURL(base, p)
-	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	if hdrPath != "" {
 		req.Header.Set("X-Yctun-Path", hdrPath)
 	}
-	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}, CheckRedirect: chanhttp.RejectRedirect}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}, CheckRedirect: chanhttp.RejectRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("CDN HTTPS request failed")

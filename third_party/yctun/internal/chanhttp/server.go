@@ -21,6 +21,7 @@ import (
 )
 
 const maxPollBytes = 512 << 10
+const maxRespBytes = 768 << 10
 const maxSessions = 128
 
 type ServerCfg struct {
@@ -62,7 +63,7 @@ func (st *sidState) signal() {
 
 func NewServer(cfg ServerCfg) *Server {
 	if cfg.IdleTTL <= 0 {
-		cfg.IdleTTL = 5 * time.Minute
+		cfg.IdleTTL = 15 * time.Minute
 	}
 	s := &Server{cfg: cfg, sid: make(map[string]*sidState), seen: make(map[string]time.Time), slots: make(chan struct{}, 64)}
 	go s.sweeper()
@@ -252,16 +253,8 @@ func (s *Server) handleUplink(w http.ResponseWriter, r *http.Request, sid string
 	default:
 	}
 
-	// 1. Drain pending pollBuf and wake dispatchLoop FIRST so outCh never deadlocks
-	st.mu.Lock()
-	st.lastSeen = time.Now()
-	buf := st.pollBuf
-	st.pollBuf = nil
-	st.pollBytes = 0
-	st.mu.Unlock()
-	st.signal()
-
-	// 2. Process incoming uplink payload if present
+	// 1. Validate uplink payload BEFORE draining pollBuf so a 400 never drops downlink frames.
+	var frames [][]byte
 	if len(parts) == 3 {
 		payload, err := base64.RawURLEncoding.DecodeString(parts[2])
 		if err != nil || len(payload) > 11000 {
@@ -274,22 +267,54 @@ func (s *Server) handleUplink(w http.ResponseWriter, r *http.Request, sid string
 				http.Error(w, "bad frame", 400)
 				return
 			}
-			if pt, err := st.opener.Open(payload[:total]); err == nil {
-				if f, err := proto.DecodeMux(pt); err == nil && f.Type != proto.TypeNop {
-					st.sess.HandleFrame(f)
-				}
-			}
+			frames = append(frames, payload[:total])
 			payload = payload[total:]
 		}
 	}
 
-	// 3. Collect any additional frames generated while processing uplink
+	// 2. Drain pending pollBuf and wake dispatchLoop BEFORE HandleFrame so outCh never deadlocks.
 	st.mu.Lock()
-	if len(st.pollBuf) > 0 {
-		buf = append(buf, st.pollBuf...)
-		st.pollBuf = nil
-		st.pollBytes = 0
-		st.signal()
+	st.lastSeen = time.Now()
+	buf := st.pollBuf
+	respBytes := st.pollBytes
+	st.pollBuf = nil
+	st.pollBytes = 0
+	st.mu.Unlock()
+	st.signal()
+
+	// 3. Process incoming uplink frames.
+	for _, rawFrame := range frames {
+		if pt, err := st.opener.Open(rawFrame); err == nil {
+			if f, err := proto.DecodeMux(pt); err == nil && f.Type != proto.TypeNop {
+				st.sess.HandleFrame(f)
+			}
+		}
+	}
+
+	// 4. Collect additional frames generated while processing uplink, bounded to maxRespBytes.
+	st.mu.Lock()
+	if len(st.pollBuf) > 0 && respBytes < maxRespBytes {
+		take := 0
+		for take < len(st.pollBuf) && respBytes+len(st.pollBuf[take]) <= maxRespBytes {
+			respBytes += len(st.pollBuf[take])
+			take++
+		}
+		if take > 0 {
+			buf = append(buf, st.pollBuf[:take]...)
+			if take == len(st.pollBuf) {
+				st.pollBuf = nil
+				st.pollBytes = 0
+			} else {
+				remaining := append([][]byte(nil), st.pollBuf[take:]...)
+				remBytes := 0
+				for _, b := range remaining {
+					remBytes += len(b)
+				}
+				st.pollBuf = remaining
+				st.pollBytes = remBytes
+			}
+			st.signal()
+		}
 	}
 	st.mu.Unlock()
 

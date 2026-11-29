@@ -17,10 +17,11 @@ import (
 )
 
 const (
-	MaxRecvBuf = 2 << 20 // окно приёма (рекламируемое)
-	MaxSendBuf = 4 << 20 // предел локальной буферизации на отправку
-	DataChunk  = 8 << 10 // макс. payload DATA-фрейма
-	MaxStreams = 512     // макс. одновременных стримов на сессию
+	MaxRecvBuf       = 2 << 20 // окно приёма (рекламируемое)
+	MaxSendBuf       = 4 << 20 // предел локальной буферизации на отправку
+	DataChunk        = 8 << 10 // макс. payload DATA-фрейма
+	MaxStreams       = 512     // макс. одновременных стримов на сессию
+	maxResendPerTick = 8       // ограничение burst при RTO/Resend против шторма
 )
 
 const (
@@ -61,6 +62,7 @@ type Stream struct {
 	lastAckWin   uint32
 	lastActivity time.Time
 	lastAckTime  time.Time
+	lastResend   time.Time
 }
 
 func newStream(sess *Session, id uint32) *Stream {
@@ -112,7 +114,7 @@ func (s *Stream) Close() error {
 	if s.state != stClosed && !s.finSent {
 		s.finSent = true
 		s.mu.Unlock()
-		s.sess.outCh <- proto.Frame{Stream: s.id, Type: proto.TypeFin}
+		s.sess.trySend(proto.Frame{Stream: s.id, Type: proto.TypeFin})
 	} else {
 		s.mu.Unlock()
 	}
@@ -143,7 +145,11 @@ func (s *Stream) write(data []byte, out chan<- proto.Frame) error {
 		win := s.freeWinLocked()
 		s.lastActivity = time.Now()
 		s.mu.Unlock()
-		out <- proto.Frame{Stream: s.id, Type: proto.TypeData, Seq: seq, Win: win, Data: chunk}
+		select {
+		case out <- proto.Frame{Stream: s.id, Type: proto.TypeData, Seq: seq, Win: win, Data: chunk}:
+		case <-s.sess.done:
+			return ErrClosed
+		}
 		data = data[n:]
 	}
 	return nil
@@ -231,13 +237,19 @@ func (s *Stream) applyAck(seq uint32, win uint32) {
 	s.mu.Unlock()
 }
 
-// resend возвращает копию неподтверждённых DATA-фреймов (для ретрансмита).
-func (s *Stream) resend() []proto.Frame {
+// resend возвращает копию до limit неподтверждённых DATA-фреймов (для ретрансмита).
+func (s *Stream) resend(limit int) []proto.Frame {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []proto.Frame
-	for _, p := range s.pend {
-		out = append(out, proto.Frame{Stream: s.id, Type: proto.TypeData, Seq: p.seq, Win: s.freeWinLocked(), Data: p.data})
+	n := len(s.pend)
+	if limit > 0 && n > limit {
+		n = limit
+	}
+	out := make([]proto.Frame, 0, n)
+	win := s.freeWinLocked()
+	for i := 0; i < n; i++ {
+		p := s.pend[i]
+		out = append(out, proto.Frame{Stream: s.id, Type: proto.TypeData, Seq: p.seq, Win: win, Data: p.data})
 	}
 	return out
 }
@@ -253,6 +265,9 @@ func (s *Stream) read(b []byte) (int, bool) {
 	if len(s.recvBuf) > 0 {
 		n := copy(b, s.recvBuf)
 		s.recvBuf = s.recvBuf[n:]
+		if len(s.recvBuf) == 0 {
+			s.recvBuf = nil
+		}
 		s.lastActivity = time.Now()
 		win := s.freeWinLocked()
 		// If window opened up significantly, send an immediate window update ACK
@@ -263,11 +278,7 @@ func (s *Stream) read(b []byte) (int, bool) {
 				if s.recvNext > 0 {
 					seq = s.recvNext - 1
 				}
-				f := proto.Frame{Stream: s.id, Type: proto.TypeAck, Seq: seq, Win: win}
-				select {
-				case s.sess.outCh <- f:
-				default:
-				}
+				s.sess.trySend(proto.Frame{Stream: s.id, Type: proto.TypeAck, Seq: seq, Win: win})
 			}
 		}
 		return n, false
@@ -292,22 +303,27 @@ func (s *Stream) sendFin(out chan<- proto.Frame) {
 	}
 	s.finSent = true
 	s.mu.Unlock()
-	out <- proto.Frame{Stream: s.id, Type: proto.TypeFin}
+	select {
+	case out <- proto.Frame{Stream: s.id, Type: proto.TypeFin}:
+	case <-s.sess.done:
+	default:
+	}
 }
 
 // ---------- Session ----------
 
 type Session struct {
-	mu            sync.Mutex
-	streams       map[uint32]*Stream
-	nextID        uint32
-	outCh         chan proto.Frame
-	onOpen        func(addr string) (net.Conn, error) // только сервер
-	opening       map[uint32]chan error               // только клиент
-	serverPending map[uint32]struct{}
-	conns         map[uint32]net.Conn
-	closed        bool
-	done          chan struct{}
+	mu                  sync.Mutex
+	streams             map[uint32]*Stream
+	nextID              uint32
+	outCh               chan proto.Frame
+	onOpen              func(addr string) (net.Conn, error) // только сервер
+	opening             map[uint32]chan error               // только клиент
+	serverPending       map[uint32]struct{}
+	conns               map[uint32]net.Conn
+	lastReconnectResend time.Time
+	closed              bool
+	done                chan struct{}
 }
 
 type OpenResult struct {
@@ -330,6 +346,16 @@ func New(onOpen func(string) (net.Conn, error)) *Session {
 }
 
 func (s *Session) Out() <-chan proto.Frame { return s.outCh }
+
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+func (s *Session) trySend(f proto.Frame) {
+	select {
+	case s.outCh <- f:
+	case <-s.done:
+	default:
+	}
+}
 
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -380,8 +406,10 @@ func (s *Session) maintenanceLoop() {
 				if now.Sub(st.lastActivity) > 90*time.Second {
 					deadStreams = append(deadStreams, st)
 				} else {
-					// 2. RTO: if unacknowledged data in flight without ACK for >= 2s, retransmit
-					if st.inFlight > 0 && now.Sub(st.lastAckTime) >= 2*time.Second {
+					// 2. RTO: if unacknowledged data in flight without ACK for >= 3s, retransmit
+					// with a 3s cooldown so slow CDN links don't trigger a retransmission storm.
+					if st.inFlight > 0 && now.Sub(st.lastAckTime) >= 3*time.Second && now.Sub(st.lastResend) >= 3*time.Second {
+						st.lastResend = now
 						resendStreams = append(resendStreams, st)
 					}
 					// 3. Wake up writer if stuck waiting for window
@@ -401,11 +429,8 @@ func (s *Session) maintenanceLoop() {
 			}
 
 			for _, st := range resendStreams {
-				for _, f := range st.resend() {
-					select {
-					case s.outCh <- f:
-					default:
-					}
+				for _, f := range st.resend(maxResendPerTick) {
+					s.trySend(f)
 				}
 			}
 		}
@@ -427,7 +452,15 @@ func (s *Session) Open(ctx context.Context, addr string) (*Stream, error) {
 	s.opening[id] = ch
 	s.mu.Unlock()
 
-	s.outCh <- proto.Frame{Stream: id, Type: proto.TypeOpen, Data: []byte(addr)}
+	select {
+	case s.outCh <- proto.Frame{Stream: id, Type: proto.TypeOpen, Data: []byte(addr)}:
+	case <-s.done:
+		s.remove(id)
+		return nil, ErrClosed
+	case <-ctx.Done():
+		s.remove(id)
+		return nil, ctx.Err()
+	}
 
 	select {
 	case err := <-ch:
@@ -436,9 +469,12 @@ func (s *Session) Open(ctx context.Context, addr string) (*Stream, error) {
 			return nil, err
 		}
 		return st, nil
+	case <-s.done:
+		s.remove(id)
+		return nil, ErrClosed
 	case <-ctx.Done():
 		s.remove(id)
-		s.outCh <- proto.Frame{Stream: id, Type: proto.TypeRst}
+		s.trySend(proto.Frame{Stream: id, Type: proto.TypeRst})
 		return nil, ctx.Err()
 	}
 }
@@ -464,13 +500,13 @@ func (s *Session) HandleFrame(f proto.Frame) {
 	switch f.Type {
 	case proto.TypeOpen:
 		if s.onOpen == nil {
-			s.outCh <- proto.Frame{Stream: f.Stream, Type: proto.TypeRst}
+			s.trySend(proto.Frame{Stream: f.Stream, Type: proto.TypeRst})
 			return
 		}
 		s.mu.Lock()
 		if s.closed || len(s.streams)+len(s.serverPending) >= MaxStreams {
 			s.mu.Unlock()
-			s.outCh <- proto.Frame{Stream: f.Stream, Type: proto.TypeOpenErr, Data: []byte("stream limit")}
+			s.trySend(proto.Frame{Stream: f.Stream, Type: proto.TypeOpenErr, Data: []byte("stream limit")})
 			return
 		}
 		if _, ok := s.streams[f.Stream]; ok {
@@ -494,7 +530,7 @@ func (s *Session) HandleFrame(f proto.Frame) {
 				s.streams[f.Stream] = st
 				s.conns[f.Stream] = conn
 				s.mu.Unlock()
-				s.outCh <- proto.Frame{Stream: f.Stream, Type: proto.TypeOpenOK, Win: uint32(MaxRecvBuf)}
+				s.trySend(proto.Frame{Stream: f.Stream, Type: proto.TypeOpenOK, Win: uint32(MaxRecvBuf)})
 				s.runPumps(st, conn)
 				return
 			}
@@ -503,7 +539,7 @@ func (s *Session) HandleFrame(f proto.Frame) {
 				conn.Close()
 			}
 			if !closed {
-				s.outCh <- proto.Frame{Stream: f.Stream, Type: proto.TypeOpenErr, Data: []byte("connect failed")}
+				s.trySend(proto.Frame{Stream: f.Stream, Type: proto.TypeOpenErr, Data: []byte("connect failed")})
 			}
 		}()
 
@@ -511,6 +547,7 @@ func (s *Session) HandleFrame(f proto.Frame) {
 		s.mu.Lock()
 		st := s.streams[f.Stream]
 		ch := s.opening[f.Stream]
+		delete(s.opening, f.Stream)
 		if st != nil {
 			st.mu.Lock()
 			st.state = stOpen
@@ -524,19 +561,28 @@ func (s *Session) HandleFrame(f proto.Frame) {
 		}
 		s.mu.Unlock()
 		if ch != nil {
-			ch <- nil
+			select {
+			case ch <- nil:
+			default:
+			}
 		}
 
 	case proto.TypeOpenErr:
 		s.mu.Lock()
 		st := s.streams[f.Stream]
 		ch := s.opening[f.Stream]
+		delete(s.opening, f.Stream)
 		if st != nil {
+			st.mu.Lock()
 			st.closeLocked(fmt.Errorf("open failed: %s", string(f.Data)))
+			st.mu.Unlock()
 		}
 		s.mu.Unlock()
 		if ch != nil {
-			ch <- fmt.Errorf("open failed: %s", string(f.Data))
+			select {
+			case ch <- fmt.Errorf("open failed: %s", string(f.Data)):
+			default:
+			}
 		}
 
 	case proto.TypeData:
@@ -547,18 +593,12 @@ func (s *Session) HandleFrame(f proto.Frame) {
 		st := s.streams[f.Stream]
 		s.mu.Unlock()
 		if st == nil {
-			select {
-			case s.outCh <- proto.Frame{Stream: f.Stream, Type: proto.TypeRst}:
-			default:
-			}
+			s.trySend(proto.Frame{Stream: f.Stream, Type: proto.TypeRst})
 			return
 		}
 		st.deliverData(f.Seq, f.Data)
 		ackSeq, ackWin := st.ackState()
-		select {
-		case s.outCh <- proto.Frame{Stream: f.Stream, Type: proto.TypeAck, Seq: ackSeq, Win: ackWin}:
-		default:
-		}
+		s.trySend(proto.Frame{Stream: f.Stream, Type: proto.TypeAck, Seq: ackSeq, Win: ackWin})
 
 	case proto.TypeAck:
 		s.mu.Lock()
@@ -588,17 +628,23 @@ func (s *Session) HandleFrame(f proto.Frame) {
 	}
 }
 
-// Resend — переслать все неподтверждённые DATA (после обрыва даунлинка).
+// Resend — переслать неподтверждённые DATA (после обрыва даунлинка), с защитой от шторма.
 func (s *Session) Resend() {
+	now := time.Now()
 	s.mu.Lock()
+	if s.closed || now.Sub(s.lastReconnectResend) < 2*time.Second {
+		s.mu.Unlock()
+		return
+	}
+	s.lastReconnectResend = now
 	streams := make([]*Stream, 0, len(s.streams))
 	for _, st := range s.streams {
 		streams = append(streams, st)
 	}
 	s.mu.Unlock()
 	for _, st := range streams {
-		for _, f := range st.resend() {
-			s.outCh <- f
+		for _, f := range st.resend(maxResendPerTick) {
+			s.trySend(f)
 		}
 	}
 }

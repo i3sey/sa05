@@ -117,7 +117,7 @@ func main() {
 		}
 		relay.ServeHTTP(w, r)
 	})
-	srv := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 25 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	srv := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 25 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10}
 	log.Printf("relayd CDN origin listening (pubhash=%s, users=%d)", proto.PubHash(pub[:]), len(users))
 	log.Fatal(srv.ListenAndServeTLS(cfg.CertFile, cfg.TLSKeyFile))
 }

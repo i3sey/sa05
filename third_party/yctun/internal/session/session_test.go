@@ -113,3 +113,36 @@ func TestServerOpenIsBounded(t *testing.T) {
 	close(unblock)
 	s.Close()
 }
+
+func TestFullOutChNeverDeadlocksHandleFrameOrClose(t *testing.T) {
+	s := New(nil)
+	// Fill outCh completely so any blocking send would deadlock.
+	for i := 0; i < cap(s.outCh); i++ {
+		s.outCh <- proto.Frame{Stream: 999, Type: proto.TypeNop}
+	}
+	st := newStream(s, 7)
+	st.pend = []pending{{seq: 0, data: []byte("abc")}}
+	st.inFlight = 3
+	s.mu.Lock()
+	s.streams[7] = st
+	s.opening[7] = make(chan error, 1)
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.HandleFrame(proto.Frame{Stream: 8, Type: proto.TypeOpen, Data: []byte("example.com:443")})
+		s.HandleFrame(proto.Frame{Stream: 7, Type: proto.TypeOpenOK, Win: MaxRecvBuf})
+		s.HandleFrame(proto.Frame{Stream: 7, Type: proto.TypeOpenOK, Win: MaxRecvBuf})
+		s.HandleFrame(proto.Frame{Stream: 7, Type: proto.TypeData, Seq: 0, Data: []byte("hello")})
+		s.Resend()
+		st.Close()
+		s.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlocked when outCh was full")
+	}
+}
