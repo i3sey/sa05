@@ -176,7 +176,7 @@ internal fun DiagnosticsScreen(
         item {
             SummaryCard(
                 title = "Сайты с ограничениями",
-                description = "Kinozal и NNMClub",
+                description = "Discord, BBC и Signal (достаточно 2 из 3)",
                 status = summary.restrictedSites
             )
         }

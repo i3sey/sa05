@@ -23,7 +23,7 @@ class ConnectivityDiagnosisTest {
     fun controlAndTwoDpiSitesConfirmBypass() {
         assertTrue(
             ConnectivityDiagnostics.bypassWorks(
-                results("google", "kinozal", "nnmclub")
+                results("google", "discord", "bbc")
             )
         )
     }
@@ -32,17 +32,22 @@ class ConnectivityDiagnosisTest {
     fun dpiSitesWithoutControlDoNotConfirmBypass() {
         assertFalse(
             ConnectivityDiagnostics.bypassWorks(
-                results("kinozal", "nnmclub")
+                results("discord", "bbc", "signal")
             )
         )
     }
 
     @Test
-    fun rutrackerDoesNotAffectBypassScore() {
+    fun singleFailedDpiSiteStillConfirmsBypassWithTwoOfThree() {
         assertEquals(
-            1,
+            2,
             ConnectivityDiagnostics.bypassScore(
-                results("google", "rutracker", "kinozal", "telegram")
+                results("google", "discord", "signal", "telegram")
+            )
+        )
+        assertTrue(
+            ConnectivityDiagnostics.bypassWorks(
+                results("google", "discord", "signal", "telegram")
             )
         )
     }
@@ -52,7 +57,7 @@ class ConnectivityDiagnosisTest {
         assertEquals(
             1,
             ConnectivityDiagnostics.bypassScore(
-                results("google", "youtube", "kinozal")
+                results("google", "youtube", "discord")
             )
         )
     }
@@ -90,7 +95,7 @@ class ConnectivityDiagnosisTest {
     @Test
     fun forbiddenResponseIsFailure() {
         val result = ConnectivityDiagnostics().classifyResponse(
-            target = ConnectivityDiagnostics.target("kinozal"),
+            target = ConnectivityDiagnostics.target("discord"),
             statusCode = 403,
             bodyBytes = 1_000,
             delayMs = 100
@@ -100,21 +105,9 @@ class ConnectivityDiagnosisTest {
     }
 
     @Test
-    fun rutracker521IsInconclusive() {
-        val result = ConnectivityDiagnostics().classifyResponse(
-            target = ConnectivityDiagnostics.target("rutracker"),
-            statusCode = 521,
-            bodyBytes = 500,
-            delayMs = 100
-        )
-
-        assertEquals(DiagnosticStatus.INCONCLUSIVE, result.status)
-    }
-
-    @Test
     fun shortHtmlResponseIsFailure() {
         val result = ConnectivityDiagnostics().classifyResponse(
-            target = ConnectivityDiagnostics.target("kinozal"),
+            target = ConnectivityDiagnostics.target("discord"),
             statusCode = 200,
             bodyBytes = 20,
             delayMs = 100

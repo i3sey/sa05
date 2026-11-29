@@ -48,12 +48,17 @@ internal fun connectionCheckSummary(
         controls.size == 2 -> ConnectionSummaryStatus.UNAVAILABLE
         else -> pending()
     }
-    val restricted = listOfNotNull(byId["kinozal"], byId["nnmclub"])
+    val restrictedIds = ConnectivityDiagnostics.dpiTargetIds
+    val restricted = restrictedIds.mapNotNull { byId[it] }
+    val restrictedSuccess = restricted.count { it.reachable }
+    val restrictedFailed = restricted.count { it.status == DiagnosticStatus.FAILED }
+    val requiredRestricted = ConnectivityDiagnostics.REQUIRED_DPI_SUCCESSES
+    val maxPossibleSuccess = restrictedIds.size - restrictedFailed
     val restrictedSites = when {
-        restricted.size == 2 && restricted.all { it.reachable } &&
+        restrictedSuccess >= requiredRestricted &&
             internet == ConnectionSummaryStatus.AVAILABLE -> ConnectionSummaryStatus.AVAILABLE
-        restricted.any { it.status == DiagnosticStatus.FAILED } ||
-            (restricted.size == 2 && internet == ConnectionSummaryStatus.UNAVAILABLE) ->
+        maxPossibleSuccess < requiredRestricted ||
+            (restricted.size == restrictedIds.size && internet == ConnectionSummaryStatus.UNAVAILABLE) ->
             ConnectionSummaryStatus.UNAVAILABLE
         else -> pending()
     }

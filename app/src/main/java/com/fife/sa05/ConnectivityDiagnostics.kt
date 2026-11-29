@@ -100,22 +100,21 @@ class ConnectivityDiagnostics {
                 allowedRedirectHosts = setOf("dzen.ru", "www.dzen.ru")
             ),
             DiagnosticTarget(
-                id = "rutracker",
-                label = "RuTracker",
-                url = "https://rutracker.org/",
-                group = DiagnosticGroup.DPI,
-                informationalOnly = true
-            ),
-            DiagnosticTarget(
-                id = "kinozal",
-                label = "Kinozal",
-                url = "https://kinozal.tv/",
+                id = "discord",
+                label = "Discord",
+                url = "https://discord.com/",
                 group = DiagnosticGroup.DPI
             ),
             DiagnosticTarget(
-                id = "nnmclub",
-                label = "NNMClub",
-                url = "https://nnmclub.to/",
+                id = "bbc",
+                label = "BBC",
+                url = "https://www.bbc.com/",
+                group = DiagnosticGroup.DPI
+            ),
+            DiagnosticTarget(
+                id = "signal",
+                label = "Signal",
+                url = "https://signal.org/",
                 group = DiagnosticGroup.DPI
             ),
             DiagnosticTarget(
@@ -517,17 +516,6 @@ class ConnectivityDiagnostics {
         finalUrl: String = target.url,
         delayMs: Long
     ): DiagnosticResult {
-        if (target.id == "rutracker" && statusCode >= 500) {
-            return DiagnosticResult(
-                target = target,
-                status = DiagnosticStatus.INCONCLUSIVE,
-                delayMs = delayMs,
-                statusCode = statusCode,
-                bodyBytes = bodyBytes,
-                finalUrl = finalUrl,
-                error = "Ошибка сайта HTTP $statusCode"
-            )
-        }
         val expected = target.expectedStatus
         val statusValid = if (expected != null) {
             statusCode == expected

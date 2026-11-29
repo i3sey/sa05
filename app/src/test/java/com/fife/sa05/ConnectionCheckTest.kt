@@ -32,7 +32,7 @@ class ConnectionCheckTest {
 
     @Test
     fun `three status summary distinguishes internet restricted sites and telegram`() {
-        val results = listOf("google", "kinozal", "nnmclub", "telegram").map { id ->
+        val results = listOf("google", "discord", "bbc", "telegram").map { id ->
             DiagnosticResult(
                 target = ConnectivityDiagnostics.target(id),
                 status = DiagnosticStatus.SUCCESS
@@ -48,12 +48,16 @@ class ConnectionCheckTest {
     }
 
     @Test
-    fun `failed restricted site is reported separately from a working internet`() {
+    fun `two failed restricted sites are reported separately from a working internet`() {
         val summary = connectionCheckSummary(
             listOf(
                 DiagnosticResult(target, DiagnosticStatus.SUCCESS),
                 DiagnosticResult(
-                    ConnectivityDiagnostics.target("kinozal"),
+                    ConnectivityDiagnostics.target("discord"),
+                    DiagnosticStatus.FAILED
+                ),
+                DiagnosticResult(
+                    ConnectivityDiagnostics.target("bbc"),
                     DiagnosticStatus.FAILED
                 )
             ),
@@ -66,13 +70,13 @@ class ConnectionCheckTest {
     }
 
     @Test
-    fun `inconclusive rutracker does not downgrade the three user statuses`() {
-        val results = listOf("google", "kinozal", "nnmclub", "telegram").map { id ->
+    fun `one failed restricted site does not falsely fail when two others succeed`() {
+        val results = listOf("google", "discord", "signal", "telegram").map { id ->
             DiagnosticResult(ConnectivityDiagnostics.target(id), DiagnosticStatus.SUCCESS)
         } + DiagnosticResult(
-            ConnectivityDiagnostics.target("rutracker"),
-            DiagnosticStatus.INCONCLUSIVE,
-            error = "HTTP 521"
+            ConnectivityDiagnostics.target("bbc"),
+            DiagnosticStatus.FAILED,
+            error = "Таймаут"
         )
 
         val summary = connectionCheckSummary(results, running = false)
