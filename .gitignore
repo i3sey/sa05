@@ -14,3 +14,5 @@
 .cxx
 local.properties
 sa05-release.jks
+/.agents/rules/local-*.md
+/.agents/scripts/

@@ -102,11 +102,14 @@ complete Xray configs. The selected profile is identified by `remarks`.
 
 - APK is intentionally restricted to `arm64-v8a`.
 - `geoip.dat` and `geosite.dat` were sourced from the published NetGuard
-  v1.3.11 APK. Native executables are now reproducibly built by
-  `scripts/build-native-arm64.sh` with Go 1.26.4 and Android NDK r29.
-- Xray is pinned to commit `d2758a023cd7f4174a5a5fa4ff66e487d4342ba0`
-  because the requested config uses modern transports including Reality,
-  XHTTP, and Hysteria.
+  v1.3.11 APK. Native executables are reproducibly built with Go 1.26.4 and
+  Android NDK r29.
+- `libxray.so` MUST be built from the Beeline-patched Xray core (base tag
+  `v26.5.9`, short 12-char Base64URL XHTTP session ID patch so Beeline CDN
+  does not return HTTP 403) using `scripts/build-xray-core.sh` (or CI
+  `.github/workflows/build-xray-core.yml`). Never ship an unpatched stock
+  Xray binary; `.github/workflows/draft-release.yml` rebuilds it fresh on
+  release.
 - `libciadpi.so` is built as a static aarch64 PIE from ByeDPI v0.17.3 and
   packaged with a `.so` name so Android extracts it as executable.
 - Current ByeDPI presets are based on the upstream v0.17.x options and examples
@@ -119,28 +122,77 @@ complete Xray configs. The selected profile is identified by `remarks`.
 - `libtgwsproxy.so` is built from Telegram WS Proxy Android v1.2.0 and is
   called through JNA. Its corresponding GPLv3 source archive is bundled under
   `third_party/tg-ws-proxy-android/`.
-- Every bundled arm64 ELF is linked for 16 KB pages. Release CI runs
-  `scripts/check-16kb-compat.sh` to validate ZIP, `PT_LOAD`, and RELRO layout.
+- Every bundled arm64 ELF is linked for 16 KB pages. CI and release workflows
+  run `python3 scripts/check-elf-16kb.py app/src/main/jniLibs/arm64-v8a/*.so`
+  and `scripts/check-16kb-compat.sh` to validate ZIP, `PT_LOAD`, and RELRO
+  layout.
 - ByeDPI and zapret2 are MIT licensed. `nfqws2` is not used because its
   NFQUEUE/firewall integration requires root on normal Android devices.
 
-## Build
+## Codebase map
+
+All Kotlin sources live under `app/src/main/java/com/fife/sa05/`:
+
+- **VPN lifecycle & modes**: `XrayVpnService.kt`, `BackendController.kt`,
+  `VpnMode.kt`, `VpnRuntimeState.kt`, `VpnServicePolicy.kt`,
+  `NetworkRecoveryPolicy.kt`, `VpnQuickSettingsTile.kt`,
+  `VpnNotificationPresentation.kt`, `VpnStatusPresentation.kt`.
+- **Core config & native bridges**: `XrayConfig.kt`, `XrayCore.kt`,
+  `Yctun.kt`, `TelegramNativeProxy.kt`, `TelegramProxyService.kt`,
+  `TelegramProxyRuntimeState.kt`.
+- **Subscriptions & profiles**: `SubscriptionRepository.kt`,
+  `SubscriptionRefresh.kt`, `SubscriptionAuth.kt`, `SubscriptionDeepLink.kt`,
+  `SubscriptionMutationLock.kt`, `ProfileSelection.kt`, `ProfileExplainers.kt`,
+  `ServerRemark.kt`, `XrayPreferences.kt`.
+- **Diagnostics & traffic**: `ConnectivityDiagnostics.kt`, `ConnectionCheck.kt`,
+  `BeelineDiagnostics.kt`, `BypassExplainers.kt`, `XrayPingEngine.kt`,
+  `TrafficUsage.kt`, `BsTraffic.kt`.
+- **In-app updates**: `AppUpdateRepository.kt`, `AppUpdateScheduler.kt`,
+  `AppUpdateInstaller.kt`, `AppUpdateNotification.kt`,
+  `AppUpdatePreferences.kt`, `AppUpdateModels.kt`, `AppUpdateCard.kt`,
+  `InstallPermissionMonitor.kt`.
+- **UI (Jetpack Compose / Material 3)**: `MainActivity.kt`,
+  `Sa05Application.kt`, `screens/` (`AuthScreen.kt`, `MainScreen.kt`,
+  `SettingsScreen.kt`, `DiagnosticsScreen.kt`, `SubscriptionReadyScreen.kt`),
+  `components/DashboardComponents.kt`, `ui/theme/`.
+- **Tests**: unit tests in `app/src/test/java/com/fife/sa05/`, instrumented
+  tests in `app/src/androidTest/java/com/fife/sa05/`.
+
+## Build and verification
+
+Requires **JDK 21** (Temurin 21 in CI) and Android SDK configured in
+`local.properties` (`sdk.dir=...`, gitignored).
+
+Build variants:
+
+- `dev` (`com.fife.sa05.dev`, suffix `-dev`) — side-by-side development build
+  for device testing without touching the installed production app:
+  `./gradlew assembleDev` -> `app/build/outputs/apk/dev/app-dev.apk`
+- `debug` (`com.fife.sa05`):
+  `./gradlew assembleDebug` -> `app/build/outputs/apk/debug/app-debug.apk`
+- `release` (`com.fife.sa05`) — signed via `RELEASE_KEYSTORE_FILE` (must point
+  outside the repo), `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`,
+  `RELEASE_KEY_PASSWORD`. Production releases are built via GitHub Actions
+  `.github/workflows/draft-release.yml`.
+
+Full local CI verification (matches `.github/workflows/app-ci.yml`):
 
 ```bash
-JAVA_HOME=/opt/android-studio/jbr ./gradlew assembleDebug
+app/scripts/tests/app-ci-workflow-test.sh
+app/scripts/check-repository-secrets.sh .
+python3 scripts/check-elf-16kb.py app/src/main/jniLibs/arm64-v8a/*.so
+./gradlew lint testDebugUnitTest assembleDev
+scripts/check-16kb-compat.sh app/build/outputs/apk/dev/app-dev.apk
 ```
 
-Rebuild native executables with:
+Rebuild native executables:
 
-```bash
-ANDROID_SDK_ROOT="$HOME/Android/Sdk" scripts/build-native-arm64.sh
-```
+- Beeline-patched Xray (`libxray.so`): `scripts/build-xray-core.sh`
+- yctun client (`librelayc.so`): `scripts/build-relayc-arm64.sh`
+- Other native binaries: `scripts/build-native-arm64.sh`
 
-Output:
-
-```text
-app/build/outputs/apk/debug/app-debug.apk
-```
+`preBuild` runs `app/scripts/check-repository-secrets.sh` and fails if
+`local.properties` or `*.jks` is tracked by Git.
 
 ## Known limits
 
